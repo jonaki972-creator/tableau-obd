@@ -18,6 +18,9 @@ const PIDS=[
 {id:"0170",n:"Pression turbo réelle",u:"kPa",f:(a,b,c,d,e)=>(d*256+e)*.03125,x:(a,b,c)=>(b*256+c)*.03125,max:300,d:0}];
 const SV=["0000fff0-0000-1000-8000-00805f9b34fb","0000ffe0-0000-1000-8000-00805f9b34fb","e7810a71-73ae-499d-8c15-faa9aef0c3f2","000018f0-0000-1000-8000-00805f9b34fb","0000ae00-0000-1000-8000-00805f9b34fb"];
 const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
+/* Plugin Bluetooth Classic : cordova-plugin-bluetooth-classic-serial-port expose "bluetoothClassicSerial" */
+const SPP="00001101-0000-1000-8000-00805F9B34FB";
+const CS=()=>window.bluetoothClassicSerial;
 let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now();
 const enc=new TextEncoder(),dec=new TextDecoder();
 const msg=t=>$("#msg").textContent=t;
@@ -42,17 +45,21 @@ function choose(paired){return new Promise(res=>{
   const done=v=>{o.remove();res(v)};
   const h=document.createElement("h3");h.textContent="Choisir l’adaptateur";b.append(h);
   const p=document.createElement("p");p.textContent=paired.length?"Adaptateurs déjà appairés (Bluetooth Classic) :":"Aucun adaptateur appairé. Appairez-le d’abord dans les réglages Bluetooth d’Android (code 1234 ou 0000), ou utilisez la recherche BLE.";b.append(p);
-  for(const d of paired){const x=document.createElement("button");x.textContent=(d.name||"Appareil")+" · "+d.address;x.onclick=()=>done({type:"classic",address:d.address});b.append(x)}
+  for(const d of paired){const ad=d.address||d.id;const x=document.createElement("button");x.textContent=(d.name||"Appareil")+" · "+ad;x.onclick=()=>done({type:"classic",address:ad});b.append(x)}
   const bl=document.createElement("button");bl.className="g";bl.textContent="Rechercher un adaptateur BLE";bl.onclick=()=>done({type:"ble"});b.append(bl);
   const an=document.createElement("button");an.className="g";an.textContent="Annuler";an.onclick=()=>done(null);b.append(an);
   document.body.append(o)})}
 
 function openClassic(addr){return new Promise((ok,no)=>{
-  const bs=window.bluetoothSerial;if(!bs)return no(new Error("Plugin Bluetooth Classic indisponible dans cette version."));
-  let up=0;
-  const t={write:s=>new Promise((a,b)=>bs.write(s,a,b)),disconnect:()=>bs.disconnect(()=>{},()=>{})};
-  bs.connect(addr,()=>{up=1;bs.subscribe(">",d=>onChunk(d.includes(">")?d:d+">"),()=>{});ok(t)},
-    e=>{if(!up)no(new Error("Connexion impossible. Vérifiez que l’adaptateur est appairé et alimenté (contact mis). "+(e&&e.message||e||"")));else lost()})})}
+  const bs=CS();if(!bs)return no(new Error("Plugin Bluetooth Classic indisponible dans cette version."));
+  let up=0,ins=0;
+  const t={write:s=>new Promise((a,b)=>bs.write(SPP,s,a,b)),disconnect:()=>bs.disconnect(()=>{},()=>{})};
+  const good=()=>{up=1;bs.subscribe(SPP,">",d=>onChunk(d.includes(">")?d:d+">"),()=>{});ok(t)};
+  const bad=e=>{
+    if(up)return lost();
+    if(!ins){ins=1;return bs.connectInsecure(addr,[SPP],good,bad)}
+    no(new Error("Connexion impossible. Vérifiez que l’adaptateur est appairé et alimenté (contact mis). "+(e&&e.message||e||"")))};
+  bs.connect(addr,[SPP],good,bad)})}
 
 async function openBle(){
   const d=await BleClient.requestDevice({optionalServices:SV});let svcs=[];
@@ -75,7 +82,7 @@ async function connect(){
   try{msg("Autorisation Bluetooth…");await BleClient.initialize({androidNeverForLocation:true});try{await BleClient.enable()}catch(_){}}
   catch(e){msg("Bluetooth refusé ou indisponible : "+(e&&e.message||e));return}
   try{
-    const bs=window.bluetoothSerial;let paired=[];
+    const bs=CS();let paired=[];
     if(bs)paired=await new Promise(r=>bs.list(x=>r(x||[]),()=>r([])));
     const pick=await choose(paired);
     if(!pick){msg("Aucun appareil choisi.");return}
