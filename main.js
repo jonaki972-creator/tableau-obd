@@ -82,8 +82,9 @@ async function connect(){
   try{msg("Autorisation Bluetooth…");await BleClient.initialize({androidNeverForLocation:true});try{await BleClient.enable()}catch(_){}}
   catch(e){msg("Bluetooth refusé ou indisponible : "+(e&&e.message||e));return}
   try{
-    const bs=CS();let paired=[];
-    if(bs)paired=await new Promise(r=>bs.list(x=>r(x||[]),()=>r([])));
+    const bs=CS();let paired=[],pe="";
+    if(bs)paired=await new Promise(r=>bs.list(x=>r(x||[]),e=>{pe=String(e&&e.message||e);r([])}));
+    msg(bs?"Plugin Classic OK, "+paired.length+" appairé(s)"+(pe?" – erreur : "+pe:""):"Plugin Classic ABSENT");
     const pick=await choose(paired);
     if(!pick){msg("Aucun appareil choisi.");return}
     msg("Connexion à l’adaptateur…");
