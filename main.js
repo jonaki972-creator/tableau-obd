@@ -18,7 +18,9 @@ const PIDS=[
 {id:"0170",n:"Pression turbo réelle",u:"kPa",f:(a,b,c,d,e)=>(d*256+e)*.03125,x:(a,b,c)=>(b*256+c)*.03125,max:300,d:0}];
 const SV=["0000fff0-0000-1000-8000-00805f9b34fb","0000ffe0-0000-1000-8000-00805f9b34fb","e7810a71-73ae-499d-8c15-faa9aef0c3f2","000018f0-0000-1000-8000-00805f9b34fb","0000ae00-0000-1000-8000-00805f9b34fb"];
 const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
-/* Plugin Bluetooth Classic : cordova-plugin-bluetooth-classic-serial-port expose "bluetoothClassicSerial" */
+/* Plugin Bluetooth Classic : cordova-plugin-bluetooth-classic-serial-port expose "bluetoothClassicSerial"
+   API (versions 1.x / 2.x) : write(deviceId, interfaceId, data, ok, ko), subscribe(deviceId, interfaceId, delimiteur, ok, ko),
+   disconnect(deviceId, interfaceId, ok, ko). */
 const SPP="00001101-0000-1000-8000-00805F9B34FB";
 const CS=()=>window.bluetoothClassicSerial;
 let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now();
@@ -35,7 +37,7 @@ function send(c,t=5000){
     if(!T)return no(new Error("Adaptateur non connecté"));
     const tm=setTimeout(()=>{wait=null;no(new Error("Pas de réponse à "+c))},t);
     wait=r=>{clearTimeout(tm);wait=null;log(r.replace(/[\r>]+/g,"\n").trim(),"<");ok(r)};
-    buf="";try{await T.write(c+"\r")}catch(e){clearTimeout(tm);no(e)}});
+    buf="";try{await T.write(c+"\r")}catch(e){clearTimeout(tm);wait=null;no(e instanceof Error?e:new Error("Erreur d’écriture : "+(e&&e.message||e)))}});
   const p=q.then(run);q=p.catch(()=>{});return p;
 }
 const lost=()=>{if(T){T=null;state(0);msg("Connexion perdue. Touchez Connecter pour reprendre.")}};
@@ -50,11 +52,18 @@ function choose(paired){return new Promise(res=>{
   const an=document.createElement("button");an.className="g";an.textContent="Annuler";an.onclick=()=>done(null);b.append(an);
   document.body.append(o)})}
 
+/* Bluetooth Classic : CORRIGÉ pour la signature du plugin 1.x / 2.x
+   (adresse de l'appareil en premier argument de write, subscribe et disconnect). */
 function openClassic(addr){return new Promise((ok,no)=>{
   const bs=CS();if(!bs)return no(new Error("Plugin Bluetooth Classic indisponible dans cette version."));
   let up=0,ins=0;
-  const t={write:s=>new Promise((a,b)=>bs.write(SPP,s,a,b)),disconnect:()=>bs.disconnect(()=>{},()=>{})};
-  const good=()=>{up=1;bs.subscribe(SPP,">",d=>onChunk(d.includes(">")?d:d+">"),()=>{});ok(t)};
+  const t={
+    write:s=>new Promise((a,b)=>bs.write(addr,SPP,s,()=>a(),e=>b(new Error("Écriture impossible : "+(e&&e.message||e))))),
+    disconnect:()=>{try{bs.disconnect(addr,SPP,()=>{},()=>{})}catch(_){}}};
+  const good=()=>{
+    if(up)return;up=1;
+    bs.subscribe(addr,SPP,">",d=>onChunk(d.includes(">")?d:d+">"),e=>log("subscribe : "+(e&&e.message||e),"!"));
+    ok(t)};
   const bad=e=>{
     if(up)return lost();
     if(!ins){ins=1;return bs.connectInsecure(addr,[SPP],good,bad)}
