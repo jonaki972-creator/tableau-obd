@@ -1,11 +1,12 @@
 import {BleClient} from '@capacitor-community/bluetooth-le';
 const $=s=>document.querySelector(s),sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const S={imp:0,tmax:110,omax:140,rise:6,drop:8,turbo:1,snd:1,rmax:6000,on:["010C","010D","0105","015C","0104","010B"]};
+const S={imp:0,tmax:110,omax:140,rise:6,drop:8,turbo:1,snd:1,rmax:6000,proto:"",on:["010C","010D","0105","015C","0104","010B"]};
 const D={...S};
 try{Object.assign(S,JSON.parse(localStorage.getItem("obd")||"{}"))}catch(e){}
 /* réglages : valeurs invalides remplacées par les valeurs par défaut */
 for(const k of ["tmax","omax","rise","drop","rmax"])if(!isFinite(S[k]))S[k]=D[k];
 if(!Array.isArray(S.on))S.on=D.on;
+if(typeof S.proto!="string")S.proto="";
 const save=()=>{try{localStorage.setItem("obd",JSON.stringify(S))}catch(e){}};
 const PIDS=[
 {id:"010C",n:"Régime moteur",u:"tr/min",f:(a,b)=>(a*256+b)/4,max:8000,d:0},
@@ -27,7 +28,7 @@ const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
    disconnect(deviceId, interfaceId, ok, ko). */
 const SPP="00001101-0000-1000-8000-00805F9B34FB";
 const CS=()=>window.bluetoothClassicSerial;
-let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},VT={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now(),connecting=0,fails=0,wl=null;
+let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},VT={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now(),connecting=0,fails=0,wl=null,SUP=null;
 const enc=new TextEncoder(),dec=new TextDecoder();
 const msg=t=>$("#msg").textContent=t;
 /* terminal : on ne garde que les 200 dernières lignes */
@@ -104,6 +105,26 @@ async function openBle(){
         w.properties.writeWithoutResponse?await BleClient.writeWithoutResponse(d.deviceId,sv.uuid,w.uuid,p):await BleClient.write(d.deviceId,sv.uuid,w.uuid,p)}},
     disconnect:()=>BleClient.disconnect(d.deviceId)}}
 
+/* --- mesures prises en charge (bitmaps 0100 / 0120 / 0140 / 0160) --- */
+const hx=n=>n.toString(16).toUpperCase().padStart(2,"0");
+function bits(m,base){
+  const ids=[];let next=0;
+  for(const h in m){const g=get({[h]:m[h]},1,base);if(!g)continue;
+    for(let i=0;i<32;i++){const b=g.d[i>>3];if(b==null)continue;
+      if(b&(0x80>>(i&7))){if(i==31)next=1;else ids.push(base+i+1)}}}
+  return{ids,next}}
+/* m0 : réponse déjà lue à 0100. Retourne l'ensemble des PID supportés, ex. "010C" */
+async function readSupported(m0){
+  const out=new Set();let m=m0,base=0;
+  for(let n=0;n<4;n++){
+    const r=bits(m,base);r.ids.forEach(p=>out.add("01"+hx(p)));
+    if(!r.next||base>=0x60)break;
+    base+=0x20;
+    try{m=parse(await send("01"+hx(base),5000))}catch(e){break}}
+  return out}
+/* affiche « n/d » sur les tuiles dont la mesure n'est pas supportée */
+function markNA(){PIDS.forEach(p=>{if(SUP&&!SUP.has(p.id)){const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}})}
+
 async function connect0(){
   try{ac=ac||new AudioContext()}catch(e){}
   try{msg("Autorisation Bluetooth…");await BleClient.initialize({androidNeverForLocation:true});try{await BleClient.enable()}catch(_){}}
@@ -117,17 +138,34 @@ async function connect0(){
     msg("Connexion à l’adaptateur…");
     T=pick.type=="ble"?await openBle():await openClassic(pick.address);
     msg("Initialisation du véhicule (contact mis)…");
-    for(const c of ["ATZ","ATE0","ATL0","ATS1","ATH1","ATSP0"])await send(c,c=="ATZ"?4000:3000);
-    const m=parse(await send("0100",15000));
+    for(const c of ["ATZ","ATE0","ATL0","ATS1","ATH1","ATAT1"])await send(c,c=="ATZ"?4000:3000);
+    let m={};
+    /* protocole mémorisé lors d'une connexion précédente : plus rapide que la détection automatique */
+    if(S.proto){
+      try{await send("ATSP"+S.proto,3000);m=parse(await send("0100",8000))}catch(e){m={}}
+      if(!Object.keys(m).length){S.proto="";save();msg("Protocole mémorisé refusé, détection automatique…")}}
+    if(!Object.keys(m).length){
+      await send("ATSP0",3000);m=parse(await send("0100",15000));
+      if(Object.keys(m).length){
+        try{const r=(await send("ATDPN",3000)).replace(/[\r\n>\s]/g,"").toUpperCase(),x=r.match(/^A?([0-9A-C])$/);if(x){S.proto=x[1];save()}}catch(_){}}}
     if(!Object.keys(m).length)throw new Error("Le véhicule ne répond pas. Vérifiez que le contact est mis.");
+    msg("Lecture des mesures prises en charge…");
+    const sp=await readSupported(m);
+    SUP=sp.size?sp:null;
     state(1);msg("Connecté.");go(tab)
   }catch(e){msg(e.name=="NotFoundError"?"Aucun appareil choisi.":(e.message||String(e)));try{T&&T.disconnect()}catch(_){}T=null;state(0)}
 }
 /* un seul essai de connexion à la fois */
 async function connect(){if(connecting)return;connecting=1;try{await connect0()}finally{connecting=0}}
-function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";if(v)keepOn();else freeScr()}
+function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;if(!v)SUP=null;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";if(v)keepOn();else freeScr()}
 $("#bc").onclick=()=>{if(on&&!demo){try{T&&T.disconnect()}catch(e){}T=null;state(0);msg("Déconnecté.")}else if(!on&&!connecting)connect()};
-$("#bd").onclick=()=>{if(demo){state(0);msg("Démo terminée.")}else if(!on&&!connecting){dc=0;try{ac=ac||new AudioContext()}catch(e){}state(1,1);msg("Mode démo : toutes les valeurs sont simulées.");go(tab)}};
+$("#bd").onclick=async()=>{
+  if(demo){state(0);msg("Démo terminée.");return}
+  if(on||connecting)return;
+  connecting=1;dc=0;try{ac=ac||new AudioContext()}catch(e){}
+  try{demo=1;const m=parse(await send("0100",3000));const s=await readSupported(m);SUP=s.size?s:null}catch(e){SUP=null}
+  connecting=0;
+  state(1,1);msg("Mode démo : toutes les valeurs sont simulées.");go(tab)};
 
 /* --- décodage --- */
 function parse(r){const m={};
@@ -145,7 +183,7 @@ const nm=h=>NAMES[h]||(h=="ECU"?"Calculateur":"Calculateur "+h);
 /* --- direct --- */
 const conv=(p,v)=>S.imp?(p.k=="v"?v*.621371:p.k=="t"?v*1.8+32:v):v;
 const unit=p=>S.imp?(p.k=="v"?"mph":p.k=="t"?"°F":p.u):p.u;
-function tiles(){$("#tiles").innerHTML=PIDS.filter(p=>S.on.includes(p.id)).map(p=>`<div class="t" id="t${p.id}"><small>${p.n}</small><b>—</b><i>${unit(p)}</i><em><u></u></em><s></s></div>`).join("")}
+function tiles(){$("#tiles").innerHTML=PIDS.filter(p=>S.on.includes(p.id)).map(p=>`<div class="t" id="t${p.id}"><small>${p.n}</small><b>—</b><i>${unit(p)}</i><em><u></u></em><s></s></div>`).join("");markNA()}
 function setv(p,v){const e=$("#t"+p.id);if(!e)return;
   p.lo=p.lo==null?v:Math.min(p.lo,v);p.hi=p.hi==null?v:Math.max(p.hi,v);
   e.querySelector("b").textContent=conv(p,v).toFixed(p.d);
@@ -167,12 +205,14 @@ function rate(id){const h=HI[id];if(!h||h.length<3)return null;const n=Date.now(
 async function loop(){
   if(busy)return;busy=1;fails=0;
   try{
-    if(!demo){try{const g=get(parse(await send("01331",2500)),1,0x33);if(g)BARO=g.d[0]}catch(e){}}
+    if(!demo&&(!SUP||SUP.has("0133"))){try{const g=get(parse(await send("01331",2500)),1,0x33);if(g)BARO=g.d[0]}catch(e){}}
     while(on){
       const row=[new Date().toISOString()];
       for(const p of PIDS.filter(want)){
         if(!on)break;
         const keep=S.on.includes(p.id);
+        /* mesure non supportée par la voiture : on ne l'interroge pas (colonne vide dans le CSV) */
+        if(SUP&&!SUP.has(p.id)){if(keep)row.push("");continue}
         /* PID en échec : on le retente seulement toutes les 30 s */
         if(p.miss>=3&&Date.now()-(p.mt||0)<30000){if(keep)row.push("");continue}
         let v=null;
@@ -283,6 +323,9 @@ function sim(c){c=c.replace(/\s/g,"").toUpperCase().slice(0,4);const t=Date.now(
   if(c.startsWith("AT"))return c=="ATRV"?"12.6V":"OK";
   switch(c){
     case"0100":return R("7E8",0x41,0,0xBE,0x3F,0xA8,0x13)+"\r"+R("7E9",0x41,0,0x88,0x18,0,1);
+    case"0120":return R("7E8",0x41,0x20,0,2,0x20,1);
+    case"0140":return R("7E8",0x41,0x40,0x40,0,0,0x11);
+    case"0160":return R("7E8",0x41,0x60,0,1,0,0);
     case"010C":return w(0x0C,Math.round((hi?3200:1900+900*Math.sin(t/2))*4));
     case"010D":return R("7E8",0x41,0x0D,Math.round(60+35*Math.sin(t/5)));
     case"0105":return R("7E8",0x41,5,Math.round(cT)+40);
