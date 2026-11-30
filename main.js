@@ -1,7 +1,11 @@
 import {BleClient} from '@capacitor-community/bluetooth-le';
 const $=s=>document.querySelector(s),sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const S={imp:0,tmax:110,omax:140,rise:6,drop:8,turbo:1,snd:1,rmax:6000,on:["010C","010D","0105","015C","0104","010B"]};
+const D={...S};
 try{Object.assign(S,JSON.parse(localStorage.getItem("obd")||"{}"))}catch(e){}
+/* réglages : valeurs invalides remplacées par les valeurs par défaut */
+for(const k of ["tmax","omax","rise","drop","rmax"])if(!isFinite(S[k]))S[k]=D[k];
+if(!Array.isArray(S.on))S.on=D.on;
 const save=()=>{try{localStorage.setItem("obd",JSON.stringify(S))}catch(e){}};
 const PIDS=[
 {id:"010C",n:"Régime moteur",u:"tr/min",f:(a,b)=>(a*256+b)/4,max:8000,d:0},
@@ -23,10 +27,23 @@ const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
    disconnect(deviceId, interfaceId, ok, ko). */
 const SPP="00001101-0000-1000-8000-00805F9B34FB";
 const CS=()=>window.bluetoothClassicSerial;
-let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now();
+let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},VT={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now(),connecting=0,fails=0,wl=null;
 const enc=new TextEncoder(),dec=new TextDecoder();
 const msg=t=>$("#msg").textContent=t;
-const log=(t,c)=>{const p=$("#term");p.textContent+=(c?c+" ":"")+t+"\n";p.scrollTop=1e9};
+/* terminal : on ne garde que les 200 dernières lignes */
+const L=[];
+const showLog=()=>{const p=$("#term");p.textContent=L.join("\n");p.scrollTop=1e9};
+const log=(t,c)=>{L.push((c?c+" ":"")+t);if(L.length>200)L.shift();if(tab=="more")showLog()};
+
+/* --- écran allumé (Wake Lock, ou plugin Capacitor KeepAwake s'il est installé) --- */
+const KA=()=>window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.KeepAwake;
+async function keepOn(){
+  try{KA()&&KA().keepAwake()}catch(e){}
+  try{if("wakeLock" in navigator&&!wl){wl=await navigator.wakeLock.request("screen");wl.addEventListener("release",()=>{wl=null})}}catch(e){wl=null}}
+function freeScr(){
+  try{KA()&&KA().allowSleep()}catch(e){}
+  try{wl&&wl.release()}catch(e){}wl=null}
+document.addEventListener("visibilitychange",()=>{if(on&&document.visibilityState=="visible")keepOn()});
 
 /* --- liaison Bluetooth : Classic (SPP) + BLE --- */
 function onChunk(s){buf+=s;if(buf.includes(">")){const r=buf;buf="";if(wait)wait(r)}}
@@ -41,6 +58,7 @@ function send(c,t=5000){
   const p=q.then(run);q=p.catch(()=>{});return p;
 }
 const lost=()=>{if(T){T=null;state(0);msg("Connexion perdue. Touchez Connecter pour reprendre.")}};
+const drop=()=>{try{const r=T&&T.disconnect();r&&r.catch&&r.catch(()=>{})}catch(_){}lost()};
 
 function choose(paired){return new Promise(res=>{
   const o=document.createElement("div");o.id="dlg";const b=document.createElement("div");o.append(b);
@@ -86,7 +104,7 @@ async function openBle(){
         w.properties.writeWithoutResponse?await BleClient.writeWithoutResponse(d.deviceId,sv.uuid,w.uuid,p):await BleClient.write(d.deviceId,sv.uuid,w.uuid,p)}},
     disconnect:()=>BleClient.disconnect(d.deviceId)}}
 
-async function connect(){
+async function connect0(){
   try{ac=ac||new AudioContext()}catch(e){}
   try{msg("Autorisation Bluetooth…");await BleClient.initialize({androidNeverForLocation:true});try{await BleClient.enable()}catch(_){}}
   catch(e){msg("Bluetooth refusé ou indisponible : "+(e&&e.message||e));return}
@@ -105,9 +123,11 @@ async function connect(){
     state(1);msg("Connecté.");go(tab)
   }catch(e){msg(e.name=="NotFoundError"?"Aucun appareil choisi.":(e.message||String(e)));try{T&&T.disconnect()}catch(_){}T=null;state(0)}
 }
-function state(v,d){on=v;demo=d||0;t0=Date.now();PIDS.forEach(p=>{p.miss=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo"}
-$("#bc").onclick=()=>{if(on&&!demo){try{T&&T.disconnect()}catch(e){}T=null;state(0);msg("Déconnecté.")}else if(!on)connect()};
-$("#bd").onclick=()=>{if(demo){state(0);msg("Démo terminée.")}else if(!on){dc=0;try{ac=ac||new AudioContext()}catch(e){}state(1,1);msg("Mode démo : toutes les valeurs sont simulées.");go(tab)}};
+/* un seul essai de connexion à la fois */
+async function connect(){if(connecting)return;connecting=1;try{await connect0()}finally{connecting=0}}
+function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";if(v)keepOn();else freeScr()}
+$("#bc").onclick=()=>{if(on&&!demo){try{T&&T.disconnect()}catch(e){}T=null;state(0);msg("Déconnecté.")}else if(!on&&!connecting)connect()};
+$("#bd").onclick=()=>{if(demo){state(0);msg("Démo terminée.")}else if(!on&&!connecting){dc=0;try{ac=ac||new AudioContext()}catch(e){}state(1,1);msg("Mode démo : toutes les valeurs sont simulées.");go(tab)}};
 
 /* --- décodage --- */
 function parse(r){const m={};
@@ -116,7 +136,9 @@ function parse(r){const m={};
       if(k==0)e.d=b.slice(1,1+(b[0]&15));else if(k==1){e.n=((b[0]&15)<<8)|b[1];e.d=b.slice(2)}else if(k==2)e.d=e.d.concat(b.slice(1))}
     else{const e=m.ECU=m.ECU||{d:[],n:0};e.d=e.d.concat(t.map(x=>parseInt(x,16)))}});
   Object.values(m).forEach(e=>{if(e.n)e.d=e.d.slice(0,e.n)});return m}
-const get=(m,mode,pid)=>{for(const h in m){const d=m[h].d,i=d.indexOf(mode+64);if(i>=0&&(pid==null||d[i+1]==pid))return{h,d:d.slice(i+(pid==null?1:2))}}};
+/* cherche la réponse (mode+0x40) suivie du bon PID ; teste toutes les occurrences, pas seulement la première */
+const get=(m,mode,pid)=>{const x=mode+64;for(const h in m){const d=m[h].d;
+  for(let i=d.indexOf(x);i>=0;i=d.indexOf(x,i+1))if(pid==null||d[i+1]==pid)return{h,d:d.slice(i+(pid==null?1:2))}}};
 const dtcOf=d=>{if(d.length%2)d=d.slice(1);const o=[];for(let i=0;i+1<d.length;i+=2){const a=d[i],b=d[i+1];if(!a&&!b)continue;o.push("PCBU"[a>>6]+((a>>4)&3)+(a&15).toString(16).toUpperCase()+b.toString(16).toUpperCase().padStart(2,"0"))}return o};
 const nm=h=>NAMES[h]||(h=="ECU"?"Calculateur":"Calculateur "+h);
 
@@ -130,40 +152,36 @@ function setv(p,v){const e=$("#t"+p.id);if(!e)return;
   e.querySelector("u").style.width=Math.max(0,Math.min(100,v/p.max*100))+"%";
   e.querySelector("s").textContent="min "+conv(p,p.lo).toFixed(p.d)+" · max "+conv(p,p.hi).toFixed(p.d);
   e.classList.toggle("w",(p.id=="0105"&&v>=S.tmax)||(p.id=="015C"&&v>=S.omax)||(p.id=="010C"&&v>S.rmax))}
-async function loopOld(){
-  if(busy)return;busy=1;
-  try{while(tab=="live"&&on){
-    const row=[new Date().toISOString()];
-    for(const p of PIDS.filter(p=>S.on.includes(p.id))){
-      if(tab!="live"||!on)break;let v=null;
-      try{const g=get(parse(await send(p.id+"1",2500)),1,parseInt(p.id.slice(2),16));if(g)v=p.f(g.d[0],g.d[1])}catch(e){if(!on)break}
-      if(v!=null)setv(p,v);row.push(v==null?"":v.toFixed(2))}
-    if(rec&&row.length>1)recd.push(row)}}
-  finally{busy=0}}
 $("#rec").onclick=()=>{rec=!rec;if(rec)recd=[];$("#rec").textContent=rec?"Arrêter ("+"enregistrement)":"Enregistrer";msg(rec?"Enregistrement en cours.":recd.length+" relevés enregistrés. Touchez Copier le CSV.")};
 $("#cp").onclick=async()=>{
   const h="heure,"+PIDS.filter(p=>S.on.includes(p.id)).map(p=>p.n+" ("+p.u+")").join(",");
   const t=[h,...recd.map(r=>r.join(","))].join("\n");
   try{await navigator.clipboard.writeText(t);msg("CSV copié ("+recd.length+" lignes).")}
-  catch(e){const p=$("#term");p.textContent=t;go("more");msg("Copie impossible : sélectionnez le texte du terminal pour le copier.")}};
+  catch(e){go("more");$("#term").textContent=t;msg("Copie impossible : sélectionnez le texte du terminal pour le copier.")}};
 
 /* --- surveillance intelligente --- */
 const ALP=["010C","0104","0105","015C","010B"];
 const want=p=>S.on.includes(p.id)||ALP.includes(p.id)||(p.id=="0170"&&S.turbo);
-function push(id,v){V[id]=v;const h=HI[id]=HI[id]||[],n=Date.now();h.push([n,v]);while(h.length&&n-h[0][0]>60000)h.shift()}
+function push(id,v){const n=Date.now();V[id]=v;VT[id]=n;const h=HI[id]=HI[id]||[];h.push([n,v]);while(h.length&&n-h[0][0]>60000)h.shift()}
 function rate(id){const h=HI[id];if(!h||h.length<3)return null;const n=Date.now();let a=null;for(const s of h)if(n-s[0]<=40000){a=s;break}if(!a)return null;const b=h[h.length-1],dt=(b[0]-a[0])/60000;return dt<1/3?null:(b[1]-a[1])/dt}
 async function loop(){
-  if(busy)return;busy=1;
+  if(busy)return;busy=1;fails=0;
   try{
     if(!demo){try{const g=get(parse(await send("01331",2500)),1,0x33);if(g)BARO=g.d[0]}catch(e){}}
     while(on){
       const row=[new Date().toISOString()];
       for(const p of PIDS.filter(want)){
-        if(!on)break;if(p.miss>=3)continue;let v=null;
-        try{const g=get(parse(await send(p.id+"1",2500)),1,parseInt(p.id.slice(2),16));if(g){v=p.f(...g.d);if(p.x)V.cmd=p.x(...g.d)}}catch(e){if(!on)break}
+        if(!on)break;
+        const keep=S.on.includes(p.id);
+        /* PID en échec : on le retente seulement toutes les 30 s */
+        if(p.miss>=3&&Date.now()-(p.mt||0)<30000){if(keep)row.push("");continue}
+        let v=null;
+        try{const r=await send(p.id+"1",2500);fails=0;const g=get(parse(r),1,parseInt(p.id.slice(2),16));if(g){v=p.f(...g.d);if(p.x)V.cmd=p.x(...g.d)}}
+        catch(e){if(!on)break;if(++fails>=4){drop();break}}
         if(v!=null&&!isNaN(v)){p.miss=0;push(p.id,v);setv(p,v)}
-        else if(++p.miss>=3){const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}
-        if(S.on.includes(p.id))row.push(v==null?"":v.toFixed(2))}
+        else if(++p.miss>=3){p.mt=Date.now();const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}
+        if(keep)row.push(v==null||isNaN(v)?"":v.toFixed(2))}
+      if(!on)break;
       evalAl();
       if(rec&&row.length>1)recd.push(row);
       await sleep(30)}}
@@ -171,19 +189,25 @@ async function loop(){
 function beep(){try{ac=ac||new AudioContext();ac.resume();[0,.3].forEach(d=>{const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=880;g.gain.value=.15;o.connect(g);g.connect(ac.destination);o.start(ac.currentTime+d);o.stop(ac.currentTime+d+.2)})}catch(e){}}
 function showAl(){const k=Object.values(AL).sort((a,b)=>(b.sev=="crit")-(a.sev=="crit"));
   $("#al").hidden=!k.length;$("#ai").innerHTML=k.map(a=>`<div class="${a.sev}">${a.t}</div>`).join("");$("#mu").hidden=!k.some(a=>a.sev=="crit")}
+/* valeur d'un capteur seulement si elle date de moins de 6 s */
+const fr=(id,n)=>VT[id]&&n-VT[id]<=6000?V[id]:null;
 function evalAl(){
-  const n=Date.now(),A={},add=(k,s,t)=>A[k]={sev:s,t},c=V["0105"],o=V["015C"],r=V["010C"],ld=V["0104"],mp=V["010B"],run=r>400;
+  const n=Date.now(),A={},add=(k,s,t)=>A[k]={sev:s,t},c=fr("0105",n),o=fr("015C",n),r=fr("010C",n),ld=fr("0104",n),mp=fr("010B",n),ra=fr("0170",n),run=r>400;
+  const dg=v=>S.imp?(v*1.8+32).toFixed(0)+" °F":v.toFixed(0)+" °C",dr=x=>(S.imp?x*1.8:x).toFixed(0)+(S.imp?" °F/min":" °C/min");
+  /* capteur qui répondait puis ne répond plus */
+  for(const [id,nom] of [["0105","du liquide de refroidissement"],["015C","de l’huile moteur"]])
+    if(VT[id]&&n-VT[id]>6000)add("l"+id,"crit","Mesure "+nom+" perdue : le capteur ne répond plus. Surveillez la température autrement.");
   const tmp=(k,v,lim,wm,nom,fault)=>{if(v==null)return;
-    if(v<=-30||v>=fault){add(k+"s","crit","Sonde "+nom+" : valeur aberrante ("+v.toFixed(0)+" °C). Capteur ou câblage défaillant : cette mesure n’est plus fiable.");return}
-    if(v>=lim)add(k,"crit","Surchauffe "+nom+" : "+v.toFixed(0)+" °C. Arrêtez-vous dès que possible.");
-    else if(v>=lim-5)add(k,"warn","Température "+nom+" élevée : "+v.toFixed(0)+" °C.");
+    if(v<=-30||v>=fault){add(k+"s","crit","Sonde "+nom+" : valeur aberrante ("+dg(v)+"). Capteur ou câblage défaillant : cette mesure n’est plus fiable.");return}
+    if(v>=lim)add(k,"crit","Surchauffe "+nom+" : "+dg(v)+". Arrêtez-vous dès que possible.");
+    else if(v>=lim-5)add(k,"warn","Température "+nom+" élevée : "+dg(v)+".");
     const q=rate(k=="c"?"0105":"015C");
     if(q!=null){
-      if(q>=S.rise&&v>=wm)add(k+"r","crit","Montée trop rapide "+nom+" : +"+q.toFixed(0)+" °C/min. Ralentissez et préparez-vous à vous arrêter.");
-      if(k=="c"&&q<=-S.drop&&v>=50&&run)add("cd","crit","Chute anormale de la température du liquide : "+q.toFixed(0)+" °C/min. Fuite de liquide ou capteur défaillant : vérifiez le niveau dès l’arrêt.")}};
+      if(q>=S.rise&&v>=wm)add(k+"r","crit","Montée trop rapide "+nom+" : +"+dr(q)+". Ralentissez et préparez-vous à vous arrêter.");
+      if(k=="c"&&q<=-S.drop&&v>=50&&run)add("cd","crit","Chute anormale de la température du liquide : "+dr(q)+". Fuite de liquide ou capteur défaillant : vérifiez le niveau dès l’arrêt.")}};
   tmp("c",c,S.tmax,85,"du liquide de refroidissement",160);
   tmp("o",o,S.omax,100,"de l’huile moteur",200);
-  if(S.turbo&&run){let bad=null;const cm=V.cmd,ra=V["0170"];
+  if(S.turbo&&run){let bad=null;const cm=ra!=null?V.cmd:null;
     if(cm!=null&&ra!=null&&cm>BARO+30){if(ra<cm*.75)bad="réelle "+ra.toFixed(0)+" kPa pour "+cm.toFixed(0)+" kPa demandés"}
     else if(mp!=null&&ld!=null&&ld>=75&&r>=2200&&mp<BARO+30)bad="pression d’admission "+mp.toFixed(0)+" kPa sous forte charge";
     if(bad){since.tb=since.tb||n;if(n-since.tb>=3000)add("tb","crit","Manque de pression turbo ("+bad+"). Fuite d’air, turbo ou électrovanne à vérifier : évitez les fortes charges.")}else since.tb=0}else since.tb=0;
@@ -211,7 +235,11 @@ $("#cl").onclick=async()=>{
   if(!arm){arm=1;b.className="d";b.textContent="Confirmer l’effacement";msg("Effacer remet aussi à zéro les tests anti-pollution et ne répare pas la panne. Touchez de nouveau pour confirmer.");
     setTimeout(()=>{arm=0;b.className="g";b.textContent="Effacer les défauts"},6000);return}
   arm=0;b.className="g";b.textContent="Effacer les défauts";
-  try{await send("04",6000);dc=1;msg("Défauts effacés. Relancez une lecture pour vérifier.");$("#dres").innerHTML=""}catch(e){msg(e.message)}};
+  try{
+    const r=parse(await send("04",6000));
+    if(Object.values(r).some(e=>e.d[0]==0x44)){dc=1;msg("Défauts effacés. Relancez une lecture pour vérifier.");$("#dres").innerHTML=""}
+    else msg("Effacement non confirmé par le véhicule. Contact mis, moteur à l’arrêt, puis réessayez.")
+  }catch(e){msg(e.message)}};
 
 /* --- calculateurs --- */
 $("#se").onclick=async()=>{
@@ -230,22 +258,21 @@ $("#vn").onclick=async()=>{
 /* --- réglages & terminal --- */
 function pl(){$("#pl").innerHTML=PIDS.map(p=>`<label><input type="checkbox" value="${p.id}" ${S.on.includes(p.id)?"checked":""}> ${p.n}</label>`).join("");
   $("#pl").onchange=()=>{S.on=[...document.querySelectorAll("#pl input:checked")].map(i=>i.value);save();tiles()}}
+/* champ numérique borné : une valeur vide ou absurde est corrigée au lieu de désactiver les alertes */
+const setn=(id,k,lo,hi)=>{$(id).onchange=e=>{let v=parseFloat(e.target.value);if(!isFinite(v))v=S[k];S[k]=Math.min(hi,Math.max(lo,v));e.target.value=S[k];save()}};
 $("#un").onchange=e=>{S.imp=+e.target.value;save();tiles()};
-$("#tm").onchange=e=>{S.tmax=+e.target.value;save()};
-$("#om").onchange=e=>{S.omax=+e.target.value;save()};
-$("#ri").onchange=e=>{S.rise=+e.target.value;save()};
-$("#dr").onchange=e=>{S.drop=+e.target.value;save()};
+setn("#tm","tmax",60,150);setn("#om","omax",60,200);setn("#ri","rise",1,30);setn("#dr","drop",1,40);setn("#rm","rmax",1000,9000);
 $("#tu").onchange=e=>{S.turbo=+e.target.checked;save()};
 $("#sn").onchange=e=>{S.snd=+e.target.checked;save();if(e.target.checked)beep()};
 $("#sc").onchange=e=>{scn=+e.target.value;t0=Date.now()};
 $("#mu").onclick=()=>{mute=Date.now()+60000};
-$("#rm").onchange=e=>{S.rmax=+e.target.value;save()};
 $("#ts").onclick=async()=>{const i=$("#ti"),c=i.value.trim().toUpperCase();if(!c)return;if(!need())return;i.value="";try{await send(c,8000)}catch(e){log(e.message,"!")}};
 $("#ti").onkeydown=e=>{if(e.key=="Enter")$("#ts").click()};
 
 /* --- onglets --- */
 function go(t){tab=t;for(const s of ["live","dtc","ecu","more"])$("#"+s).hidden=s!=t;
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("a",b.dataset.t==t));
+  if(t=="more")showLog();
   if(on)loop()}
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>go(b.dataset.t));
 
