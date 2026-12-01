@@ -8,19 +8,117 @@ for(const k of ["tmax","omax","rise","drop","rmax"])if(!isFinite(S[k]))S[k]=D[k]
 if(!Array.isArray(S.on))S.on=D.on;
 if(typeof S.proto!="string")S.proto="";
 const save=()=>{try{localStorage.setItem("obd",JSON.stringify(S))}catch(e){}};
+const pc=(a,b)=>a*256+b,pct=a=>a*100/255,trim=a=>a*100/128-100,tt=a=>a-40,lam=(a,b)=>pc(a,b)*2/65536,tc=(a,b)=>pc(a,b)/10-40,sg=(a,b)=>{const v=pc(a,b);return v>32767?v-65536:v};
+const H=(...x)=>x.map(v=>v.toString(16).toUpperCase().padStart(2,"0")).join(" ");
+const P=(id,n,u,f,max,d=0,k)=>({id:"01"+id,n,u,f,max,d,k});
+const SN=["B1S1","B1S2","B1S3","B1S4","B2S1","B2S2","B2S3","B2S4"];
+const FT=["Inconnu","Essence","Méthanol","Éthanol","Diesel","GPL","Gaz naturel","Propane","Électrique"];
+/* les 124 mesures standard (PID 01 à 7F, hors les 3 PID de bitmap 20/40/60) ; les mesures « brut » sont affichées en hexadécimal */
 const PIDS=[
-{id:"010C",n:"Régime moteur",u:"tr/min",f:(a,b)=>(a*256+b)/4,max:8000,d:0},
-{id:"010D",n:"Vitesse",u:"km/h",f:a=>a,max:240,d:0,k:"v"},
-{id:"0105",n:"Liquide de refroidissement",u:"°C",f:a=>a-40,max:130,d:0,k:"t"},
-{id:"0104",n:"Charge moteur",u:"%",f:a=>a*100/255,max:100,d:0},
-{id:"0111",n:"Papillon",u:"%",f:a=>a*100/255,max:100,d:0},
-{id:"010F",n:"Air d’admission",u:"°C",f:a=>a-40,max:80,d:0,k:"t"},
-{id:"0110",n:"Débit d’air (MAF)",u:"g/s",f:(a,b)=>(a*256+b)/100,max:150,d:1},
-{id:"012F",n:"Niveau de carburant",u:"%",f:a=>a*100/255,max:100,d:0},
-{id:"015C",n:"Huile moteur",u:"°C",f:a=>a-40,max:150,d:0,k:"t"},
-{id:"0142",n:"Tension calculateur",u:"V",f:(a,b)=>(a*256+b)/1000,max:16,d:1},
-{id:"010B",n:"Pression d’admission",u:"kPa",f:a=>a,max:300,d:0},
-{id:"0170",n:"Pression turbo réelle",u:"kPa",f:(a,b,c,d,e)=>(d*256+e)*.03125,x:(a,b,c)=>(b*256+c)*.03125,max:300,d:0}];
+P("01","Voyant moteur (MIL) et codes","",a=>(a&128?"Allumé ":"Éteint ")+(a&127)+" code(s)",1),
+P("02","Code défaut figé","",(a,b)=>dtcOf([a,b])[0]||"Aucun",1),
+P("03","Boucle carburant banque 1","",a=>({1:"Ouverte froid",2:"Fermée",4:"Ouverte charge",8:"Ouverte défaut",16:"Fermée défaut"}[a]||"Inactive"),1),
+P("04","Charge moteur","%",pct,100),
+P("05","Liquide de refroidissement","°C",tt,130,0,"t"),
+P("06","Correction carburant court terme B1","%",trim,100),
+P("07","Correction carburant long terme B1","%",trim,100),
+P("08","Correction carburant court terme B2","%",trim,100),
+P("09","Correction carburant long terme B2","%",trim,100),
+P("0A","Pression carburant","kPa",a=>a*3,765),
+P("0B","Pression d’admission","kPa",a=>a,300),
+P("0C","Régime moteur","tr/min",(a,b)=>pc(a,b)/4,8000),
+P("0D","Vitesse","km/h",a=>a,240,0,"v"),
+P("0E","Avance à l’allumage","°",a=>a/2-64,64,1),
+P("0F","Air d’admission","°C",tt,80,0,"t"),
+P("10","Débit d’air (MAF)","g/s",(a,b)=>pc(a,b)/100,150,1),
+P("11","Papillon","%",pct,100),
+P("12","Air secondaire (brut)","",H,1),
+P("13","Sondes O₂ présentes 2 banques (brut)","",H,1),
+...SN.map((s,i)=>P(H(0x14+i),"Sonde O₂ "+s+" (tension)","V",a=>a/200,1.3,2)),
+P("1C","Norme OBD du véhicule (code)","",a=>a,50),
+P("1D","Sondes O₂ présentes 4 banques (brut)","",H,1),
+P("1E","Prise de force (PTO)","",a=>a&1?"Active":"Inactive",1),
+P("1F","Durée depuis le démarrage","s",pc,3600),
+P("21","Distance voyant MIL allumé","km",pc,65535),
+P("22","Pression rampe (vide collecteur)","kPa",(a,b)=>pc(a,b)*.079,5200),
+P("23","Pression rampe carburant (jauge)","kPa",(a,b)=>pc(a,b)*10,655350),
+...SN.map((s,i)=>P(H(0x24+i),"Sonde O₂ large "+s+" (λ)","λ",lam,2,2)),
+P("2C","EGR commandé","%",pct,100),
+P("2D","Erreur EGR","%",trim,100),
+P("2E","Purge évaporation commandée","%",pct,100),
+P("2F","Niveau de carburant","%",pct,100),
+P("30","Démarrages à chaud depuis effacement","",a=>a,255),
+P("31","Distance depuis effacement des codes","km",pc,65535),
+P("32","Pression vapeur système EVAP","Pa",(a,b)=>sg(a,b)/4,8192),
+P("33","Pression atmosphérique","kPa",a=>a,110),
+...SN.map((s,i)=>P(H(0x34+i),"Sonde O₂ "+s+" (λ mesure en courant)","λ",lam,2,2)),
+P("3C","Température catalyseur B1S1","°C",tc,1000,0,"t"),
+P("3D","Température catalyseur B2S1","°C",tc,1000,0,"t"),
+P("3E","Température catalyseur B1S2","°C",tc,1000,0,"t"),
+P("3F","Température catalyseur B2S2","°C",tc,1000,0,"t"),
+P("41","Statut des tests du cycle (brut)","",H,1),
+P("42","Tension calculateur","V",(a,b)=>pc(a,b)/1000,16,1),
+P("43","Charge absolue","%",(a,b)=>pc(a,b)*100/255,100),
+P("44","Rapport air/carburant commandé (λ)","λ",lam,2,2),
+P("45","Papillon relatif","%",pct,100),
+P("46","Température extérieure","°C",tt,60,0,"t"),
+P("47","Papillon absolu B","%",pct,100),
+P("48","Papillon absolu C","%",pct,100),
+P("49","Pédale d’accélérateur D","%",pct,100),
+P("4A","Pédale d’accélérateur E","%",pct,100),
+P("4B","Pédale d’accélérateur F","%",pct,100),
+P("4C","Papillon commandé","%",pct,100),
+P("4D","Durée voyant MIL allumé","min",pc,65535),
+P("4E","Durée depuis effacement des codes","min",pc,65535),
+P("4F","Valeurs maximales (brut)","",H,1),
+P("50","Débit d’air maximal (MAF)","g/s",a=>a*10,2550),
+P("51","Type de carburant","",a=>FT[a]||"Code "+a,1),
+P("52","Part d’éthanol","%",pct,100),
+P("53","Pression vapeur EVAP absolue","kPa",(a,b)=>pc(a,b)/200,330,1),
+P("54","Pression vapeur EVAP","Pa",(a,b)=>pc(a,b)-32767,32767),
+P("55","Correction O₂ court terme B1/B3","%",trim,100),
+P("56","Correction O₂ long terme B1/B3","%",trim,100),
+P("57","Correction O₂ court terme B2/B4","%",trim,100),
+P("58","Correction O₂ long terme B2/B4","%",trim,100),
+P("59","Pression rampe absolue","kPa",(a,b)=>pc(a,b)*10,655350),
+P("5A","Pédale d’accélérateur relative","%",pct,100),
+P("5B","Batterie hybride restante","%",pct,100),
+P("5C","Huile moteur","°C",tt,150,0,"t"),
+P("5D","Calage de l’injection","°",(a,b)=>pc(a,b)/128-210,50,1),
+P("5E","Consommation instantanée","L/h",(a,b)=>pc(a,b)/20,100,1),
+P("5F","Normes d’émission (brut)","",H,1),
+P("61","Couple demandé","%",a=>a-125,125),
+P("62","Couple réel","%",a=>a-125,125),
+P("63","Couple de référence","Nm",pc,2000),
+P("64","Couple moteur (point ralenti)","%",a=>a-125,125),
+P("65","Entrées/sorties auxiliaires (brut)","",H,1),
+P("66","Débit d’air MAF (capteur A)","g/s",(a,b,c)=>pc(b,c)/32,150,1),
+P("67","Liquide de refroidissement (capteur 1)","°C",(a,b)=>b-40,130,0,"t"),
+P("68","Air d’admission (capteur 1)","°C",(a,b)=>b-40,80,0,"t"),
+P("69","EGR réel et commandé (brut)","",H,1),
+P("6A","Air d’admission diesel commandé (brut)","",H,1),
+P("6B","Température EGR","°C",(a,b)=>b-40,700,0,"t"),
+P("6C","Papillon commandé et relatif (brut)","",H,1),
+P("6D","Régulation pression carburant (brut)","",H,1),
+P("6E","Régulation pression injection (brut)","",H,1),
+P("6F","Pression entrée compresseur turbo","kPa",(a,b)=>b,255),
+Object.assign(P("70","Pression turbo réelle","kPa",(a,b,c,d,e)=>pc(d,e)*.03125,300),{x:(a,b,c)=>pc(b,c)*.03125}),
+P("71","Turbo géométrie variable (brut)","",H,1),
+P("72","Soupape de décharge turbo (brut)","",H,1),
+P("73","Pression d’échappement","kPa",(a,b,c)=>pc(b,c)/10,500,1),
+P("74","Régime turbo","tr/min",(a,b,c)=>pc(b,c)*10,200000),
+P("75","Turbo A : air entrée compresseur","°C",(a,b)=>b-40,200,0,"t"),
+P("76","Turbo B : air entrée compresseur","°C",(a,b)=>b-40,200,0,"t"),
+P("77","Température air de suralimentation","°C",(a,b)=>b-40,150,0,"t"),
+P("78","Température échappement banque 1","°C",(a,b,c)=>tc(b,c),1000,0,"t"),
+P("79","Température échappement banque 2","°C",(a,b,c)=>tc(b,c),1000,0,"t"),
+P("7A","Pression différentielle FAP banque 1","kPa",(a,b,c)=>pc(b,c)/100,50,1),
+P("7B","Pression différentielle FAP banque 2","kPa",(a,b,c)=>pc(b,c)/100,50,1),
+P("7C","Température FAP banque 1","°C",(a,b,c)=>tc(b,c),1000,0,"t"),
+P("7D","Zone NOx NTE (brut)","",H,1),
+P("7E","Zone particules NTE (brut)","",H,1),
+P("7F","Durée de fonctionnement moteur","s",(a,b,c,d,e)=>b*16777216+c*65536+d*256+e,1e6)
+].sort((x,y)=>x.id<y.id?-1:1);
 const SV=["0000fff0-0000-1000-8000-00805f9b34fb","0000ffe0-0000-1000-8000-00805f9b34fb","e7810a71-73ae-499d-8c15-faa9aef0c3f2","000018f0-0000-1000-8000-00805f9b34fb","0000ae00-0000-1000-8000-00805f9b34fb"];
 const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
 /* Plugin Bluetooth Classic : cordova-plugin-bluetooth-classic-serial-port expose "bluetoothClassicSerial"
@@ -157,7 +255,7 @@ async function connect0(){
 }
 /* un seul essai de connexion à la fois */
 async function connect(){if(connecting)return;connecting=1;try{await connect0()}finally{connecting=0}}
-function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;if(!v)SUP=null;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";if(v)keepOn();else freeScr()}
+function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;if(!v)SUP=null;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";pl();if(v)keepOn();else freeScr()}
 $("#bc").onclick=()=>{if(on&&!demo){try{T&&T.disconnect()}catch(e){}T=null;state(0);msg("Déconnecté.")}else if(!on&&!connecting)connect()};
 $("#bd").onclick=async()=>{
   if(demo){state(0);msg("Démo terminée.");return}
@@ -185,6 +283,7 @@ const conv=(p,v)=>S.imp?(p.k=="v"?v*.621371:p.k=="t"?v*1.8+32:v):v;
 const unit=p=>S.imp?(p.k=="v"?"mph":p.k=="t"?"°F":p.u):p.u;
 function tiles(){$("#tiles").innerHTML=PIDS.filter(p=>S.on.includes(p.id)).map(p=>`<div class="t" id="t${p.id}"><small>${p.n}</small><b>—</b><i>${unit(p)}</i><em><u></u></em><s></s></div>`).join("");markNA()}
 function setv(p,v){const e=$("#t"+p.id);if(!e)return;
+  if(typeof v=="string"){e.querySelector("b").textContent=v;return}
   p.lo=p.lo==null?v:Math.min(p.lo,v);p.hi=p.hi==null?v:Math.max(p.hi,v);
   e.querySelector("b").textContent=conv(p,v).toFixed(p.d);
   e.querySelector("u").style.width=Math.max(0,Math.min(100,v/p.max*100))+"%";
@@ -192,7 +291,7 @@ function setv(p,v){const e=$("#t"+p.id);if(!e)return;
   e.classList.toggle("w",(p.id=="0105"&&v>=S.tmax)||(p.id=="015C"&&v>=S.omax)||(p.id=="010C"&&v>S.rmax))}
 $("#rec").onclick=()=>{rec=!rec;if(rec)recd=[];$("#rec").textContent=rec?"Arrêter ("+"enregistrement)":"Enregistrer";msg(rec?"Enregistrement en cours.":recd.length+" relevés enregistrés. Touchez Copier le CSV.")};
 $("#cp").onclick=async()=>{
-  const h="heure,"+PIDS.filter(p=>S.on.includes(p.id)).map(p=>p.n+" ("+p.u+")").join(",");
+  const h="heure,"+PIDS.filter(p=>S.on.includes(p.id)).map(p=>p.n+(p.u?" ("+p.u+")":"")).join(",");
   const t=[h,...recd.map(r=>r.join(","))].join("\n");
   try{await navigator.clipboard.writeText(t);msg("CSV copié ("+recd.length+" lignes).")}
   catch(e){go("more");$("#term").textContent=t;msg("Copie impossible : sélectionnez le texte du terminal pour le copier.")}};
@@ -218,9 +317,9 @@ async function loop(){
         let v=null;
         try{const r=await send(p.id+"1",2500);fails=0;const g=get(parse(r),1,parseInt(p.id.slice(2),16));if(g){v=p.f(...g.d);if(p.x)V.cmd=p.x(...g.d)}}
         catch(e){if(!on)break;if(++fails>=4){drop();break}}
-        if(v!=null&&!isNaN(v)){p.miss=0;push(p.id,v);setv(p,v)}
+        if(v!=null&&(typeof v=="string"||!isNaN(v))){p.miss=0;push(p.id,v);setv(p,v)}
         else if(++p.miss>=3){p.mt=Date.now();const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}
-        if(keep)row.push(v==null||isNaN(v)?"":v.toFixed(2))}
+        if(keep)row.push(v==null?"":typeof v=="string"?v:isNaN(v)?"":v.toFixed(2))}
       if(!on)break;
       evalAl();
       if(rec&&row.length>1)recd.push(row);
@@ -296,8 +395,13 @@ $("#vn").onclick=async()=>{
     c.append(h,p);$("#eres").prepend(c);msg(v?"VIN lu.":"Ce véhicule ne fournit pas son VIN.")}catch(e){msg(e.message)}};
 
 /* --- réglages & terminal --- */
-function pl(){$("#pl").innerHTML=PIDS.map(p=>`<label><input type="checkbox" value="${p.id}" ${S.on.includes(p.id)?"checked":""}> ${p.n}</label>`).join("");
-  $("#pl").onchange=()=>{S.on=[...document.querySelectorAll("#pl input:checked")].map(i=>i.value);save();tiles()}}
+function pl(){
+  /* mesures non supportées par la voiture : grisées et non sélectionnables (une fois connecté) */
+  $("#pl").innerHTML=PIDS.map(p=>{const na=SUP&&!SUP.has(p.id);
+    return `<label${na?' style="opacity:.4"':""}><input type="checkbox" value="${p.id}" ${!na&&S.on.includes(p.id)?"checked":""} ${na?"disabled":""}> ${p.n}${na?" (non supporté)":""}</label>`}).join("");
+  $("#pl").onchange=()=>{
+    const keep=SUP?S.on.filter(id=>!SUP.has(id)):[];
+    S.on=[...keep,...[...document.querySelectorAll("#pl input:checked")].map(i=>i.value)];save();tiles()}}
 /* champ numérique borné : une valeur vide ou absurde est corrigée au lieu de désactiver les alertes */
 const setn=(id,k,lo,hi)=>{$(id).onchange=e=>{let v=parseFloat(e.target.value);if(!isFinite(v))v=S[k];S[k]=Math.min(hi,Math.max(lo,v));e.target.value=S[k];save()}};
 $("#un").onchange=e=>{S.imp=+e.target.value;save();tiles()};
