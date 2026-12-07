@@ -1,12 +1,20 @@
 import {BleClient} from '@capacitor-community/bluetooth-le';
+import {Capacitor} from '@capacitor/core';
+import {KeepAwake} from '@capacitor-community/keep-awake';
+import {LocalNotifications} from '@capacitor/local-notifications';
+import {ForegroundService,Importance} from '@capawesome-team/capacitor-android-foreground-service';
+const NATIVE=Capacitor.isNativePlatform()&&Capacitor.getPlatform()=="android";
 const $=s=>document.querySelector(s),sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const S={imp:0,tmax:110,omax:140,rise:6,drop:8,turbo:1,snd:1,rmax:6000,proto:"",on:["010C","010D","0105","015C","0104","010B"]};
+/* cède la main sans minuterie : setTimeout est ralenti par Android quand l'appli n'est plus visible */
+const tick=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)});
+const S={imp:0,tmax:110,omax:140,rise:6,drop:8,turbo:1,snd:1,bg:1,rmax:6000,proto:"",on:["010C","010D","0105","015C","0104","010B"]};
 const D={...S};
 try{Object.assign(S,JSON.parse(localStorage.getItem("obd")||"{}"))}catch(e){}
 /* réglages : valeurs invalides remplacées par les valeurs par défaut */
 for(const k of ["tmax","omax","rise","drop","rmax"])if(!isFinite(S[k]))S[k]=D[k];
 if(!Array.isArray(S.on))S.on=D.on;
 if(typeof S.proto!="string")S.proto="";
+S.bg=S.bg?1:0;
 const save=()=>{try{localStorage.setItem("obd",JSON.stringify(S))}catch(e){}};
 const pc=(a,b)=>a*256+b,pct=a=>a*100/255,trim=a=>a*100/128-100,tt=a=>a-40,lam=(a,b)=>pc(a,b)*2/65536,tc=(a,b)=>pc(a,b)/10-40,sg=(a,b)=>{const v=pc(a,b);return v>32767?v-65536:v};
 const H=(...x)=>x.map(v=>v.toString(16).toUpperCase().padStart(2,"0")).join(" ");
@@ -126,7 +134,7 @@ const NAMES={"7E8":"Moteur (ECM)","7E9":"Boîte de vitesses (TCM)"};
    disconnect(deviceId, interfaceId, ok, ko). */
 const SPP="00001101-0000-1000-8000-00805F9B34FB";
 const CS=()=>window.bluetoothClassicSerial;
-let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},VT={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now(),connecting=0,fails=0,wl=null,SUP=null;
+let T=null,q=Promise.resolve(),buf="",wait=null,on=0,demo=0,tab="live",busy=0,rec=0,recd=[],dc=0,BARO=101,V={},VT={},HI={},since={},AL={},lastBeep=0,mute=0,ac,scn=0,t0=Date.now(),connecting=0,fails=0,wl=null,SUP=null,rr=0,cyc=1500,bgUp=0,bgGen=0,notifAsked=0,bgTxt="",bgAt=0;
 const enc=new TextEncoder(),dec=new TextDecoder();
 const msg=t=>$("#msg").textContent=t;
 /* terminal : on ne garde que les 200 dernières lignes */
@@ -134,15 +142,52 @@ const L=[];
 const showLog=()=>{const p=$("#term");p.textContent=L.join("\n");p.scrollTop=1e9};
 const log=(t,c)=>{L.push((c?c+" ":"")+t);if(L.length>200)L.shift();if(tab=="more")showLog()};
 
-/* --- écran allumé (Wake Lock, ou plugin Capacitor KeepAwake s'il est installé) --- */
-const KA=()=>window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.KeepAwake;
+/* --- écran allumé (plugin KeepAwake sur Android, Wake Lock dans un navigateur) --- */
 async function keepOn(){
-  try{KA()&&KA().keepAwake()}catch(e){}
+  if(NATIVE){try{await KeepAwake.keepAwake()}catch(e){}return}
   try{if("wakeLock" in navigator&&!wl){wl=await navigator.wakeLock.request("screen");wl.addEventListener("release",()=>{wl=null})}}catch(e){wl=null}}
 function freeScr(){
-  try{KA()&&KA().allowSleep()}catch(e){}
+  if(NATIVE){KeepAwake.allowSleep().catch(()=>{});return}
   try{wl&&wl.release()}catch(e){}wl=null}
-document.addEventListener("visibilitychange",()=>{if(on&&document.visibilityState=="visible")keepOn()});
+
+/* --- arrière-plan (Android) : service au premier plan + notifications d'alerte ---
+   Le service garde le processus et le processeur actifs, écran éteint ou autre appli au premier plan.
+   Quand l'appli n'est plus visible, les alertes critiques passent par une notification (son + vibration). */
+const ICON="ic_stat_obd",CH_SVC="obd_service",CH_ALERT="obd_alertes",SVC_ID=7001;
+const nid={},nlast={};let nnext=7100;
+const notifId=k=>nid[k]||(nid[k]=nnext++);
+async function bgStart(){
+  if(!NATIVE||!S.bg||bgUp)return;
+  const g=++bgGen;bgUp=1;
+  try{
+    if(!notifAsked){notifAsked=1;try{await LocalNotifications.requestPermissions()}catch(e){}}
+    await ForegroundService.createNotificationChannel({id:CH_SVC,name:"Surveillance moteur",description:"Notification permanente pendant la surveillance",importance:Importance.Low});
+    await LocalNotifications.createChannel({id:CH_ALERT,name:"Alertes moteur",description:"Surchauffe, chute de température, turbo, connexion perdue",importance:5,visibility:1,vibration:true,lights:true});
+    if(g!==bgGen)return;
+    await ForegroundService.startForegroundService({id:SVC_ID,title:"Tableau OBD",body:"Surveillance moteur en cours",smallIcon:ICON,notificationChannelId:CH_SVC,silent:true});
+    if(g!==bgGen){ForegroundService.stopForegroundService().catch(()=>{});return}
+    bgTxt="";bgAt=0;log("Surveillance en arrière-plan activée.","*")
+  }catch(e){if(g===bgGen)bgUp=0;log("Arrière-plan indisponible : "+(e&&e.message||e),"!")}}
+function bgStop(){
+  bgGen++;
+  if(!bgUp)return;bgUp=0;
+  if(NATIVE)ForegroundService.stopForegroundService().catch(()=>{})}
+/* texte de la notification permanente : températures et régime, au plus toutes les 10 s */
+function bgUpdate(){
+  if(!bgUp||!NATIVE)return;const n=Date.now();if(n-bgAt<10000)return;
+  const c=fr("0105",n),o=fr("015C",n),r=fr("010C",n),tf=v=>S.imp?Math.round(v*1.8+32)+" °F":Math.round(v)+" °C";
+  const t=[c!=null?"Liquide "+tf(c):"",o!=null?"Huile "+tf(o):"",r!=null?Math.round(r)+" tr/min":""].filter(Boolean).join(" · ")||"Surveillance moteur en cours";
+  if(t===bgTxt)return;bgTxt=t;bgAt=n;
+  ForegroundService.updateForegroundService({id:SVC_ID,title:"Tableau OBD",body:t,smallIcon:ICON,notificationChannelId:CH_SVC,silent:true}).catch(()=>{})}
+/* notification d'alerte, seulement si l'appli n'est pas visible ; une par alerte et par 30 s */
+function notifyAlert(key,txt){
+  if(!NATIVE||!S.bg||!document.hidden)return;
+  const n=Date.now();if(nlast[key]&&n-nlast[key]<30000)return;nlast[key]=n;
+  LocalNotifications.schedule({notifications:[{id:notifId(key),title:"Alerte moteur",body:txt,channelId:CH_ALERT,smallIcon:ICON,autoCancel:true}]}).catch(()=>{})}
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState!="visible")return;
+  if(on)keepOn();
+  if(NATIVE){LocalNotifications.removeAllDeliveredNotifications().catch(()=>{});for(const k in nlast)delete nlast[k]}});
 
 /* --- liaison Bluetooth : Classic (SPP) + BLE --- */
 function onChunk(s){buf+=s;if(buf.includes(">")){const r=buf;buf="";if(wait)wait(r)}}
@@ -156,7 +201,7 @@ function send(c,t=5000){
     buf="";try{await T.write(c+"\r")}catch(e){clearTimeout(tm);wait=null;no(e instanceof Error?e:new Error("Erreur d’écriture : "+(e&&e.message||e)))}});
   const p=q.then(run);q=p.catch(()=>{});return p;
 }
-const lost=()=>{if(T){T=null;state(0);msg("Connexion perdue. Touchez Connecter pour reprendre.")}};
+const lost=()=>{if(T){T=null;state(0);msg("Connexion perdue. Touchez Connecter pour reprendre.");notifyAlert("lost","Connexion à l’adaptateur perdue : la surveillance du moteur est arrêtée.")}};
 const drop=()=>{try{const r=T&&T.disconnect();r&&r.catch&&r.catch(()=>{})}catch(_){}lost()};
 
 function choose(paired){return new Promise(res=>{
@@ -233,6 +278,7 @@ async function connect0(){
     msg(bs?"Plugin Classic OK, "+paired.length+" appairé(s)"+(pe?" – erreur : "+pe:""):"Plugin Classic ABSENT");
     const pick=await choose(paired);
     if(!pick){msg("Aucun appareil choisi.");return}
+    await bgStart();
     msg("Connexion à l’adaptateur…");
     T=pick.type=="ble"?await openBle():await openClassic(pick.address);
     msg("Initialisation du véhicule (contact mis)…");
@@ -251,11 +297,11 @@ async function connect0(){
     const sp=await readSupported(m);
     SUP=sp.size?sp:null;
     state(1);msg("Connecté.");go(tab)
-  }catch(e){msg(e.name=="NotFoundError"?"Aucun appareil choisi.":(e.message||String(e)));try{T&&T.disconnect()}catch(_){}T=null;state(0)}
+  }catch(e){msg(e.name=="NotFoundError"?"Aucun appareil choisi.":(e.message||String(e)));try{T&&T.disconnect()}catch(e){}T=null;state(0)}
 }
 /* un seul essai de connexion à la fois */
 async function connect(){if(connecting)return;connecting=1;try{await connect0()}finally{connecting=0}}
-function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;if(!v)SUP=null;PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";pl();if(v)keepOn();else freeScr()}
+function state(v,d){on=v;demo=d||0;t0=Date.now();fails=0;rr=0;cyc=1500;if(!v){SUP=null;bgStop()}PIDS.forEach(p=>{p.miss=0;p.mt=0;p.lo=p.hi=null});for(const k in HI)delete HI[k];for(const k in V)delete V[k];for(const k in VT)delete VT[k];for(const k in AL)delete AL[k];BARO=101;showAl();const s=$("#st");s.className=v?"on":"";s.textContent=v?(demo?"Mode démo : données simulées":"Connecté"):"Déconnecté";$("#bc").textContent=v&&!demo?"Déconnecter":"Connecter";$("#bd").textContent=demo?"Quitter la démo":"Démo";pl();if(v)keepOn();else freeScr()}
 $("#bc").onclick=()=>{if(on&&!demo){try{T&&T.disconnect()}catch(e){}T=null;state(0);msg("Déconnecté.")}else if(!on&&!connecting)connect()};
 $("#bd").onclick=async()=>{
   if(demo){state(0);msg("Démo terminée.");return}
@@ -301,41 +347,54 @@ const ALP=["010C","0104","0105","015C","010B"];
 const want=p=>S.on.includes(p.id)||ALP.includes(p.id)||(p.id=="0170"&&S.turbo);
 function push(id,v){const n=Date.now();V[id]=v;VT[id]=n;const h=HI[id]=HI[id]||[];h.push([n,v]);while(h.length&&n-h[0][0]>60000)h.shift()}
 function rate(id){const h=HI[id];if(!h||h.length<3)return null;const n=Date.now();let a=null;for(const s of h)if(n-s[0]<=40000){a=s;break}if(!a)return null;const b=h[h.length-1],dt=(b[0]-a[0])/60000;return dt<1/3?null:(b[1]-a[1])/dt}
+/* Ordre de lecture : les mesures critiques (alertes) sont lues à chaque tour, les autres mesures cochées
+   par petits lots tournants. Un tour reste court (~1 s) même avec des dizaines de mesures cochées. */
+const BATCH=4;
+const isCrit=p=>ALP.includes(p.id)||(p.id=="0170"&&S.turbo);
+/* non supportée par la voiture, ou en échec (on ne la retente que toutes les 30 s) : on ne l'interroge pas */
+const usable=p=>!(SUP&&!SUP.has(p.id))&&!(p.miss>=3&&Date.now()-(p.mt||0)<30000);
+/* une mesure est périmée après 6 s, ou 4 tours si les tours sont lents (20 s au maximum) */
+const stale=()=>Math.min(20000,Math.max(6000,cyc*4));
+async function readPid(p){
+  let v=null;
+  try{const r=await send(p.id+"1",2500);fails=0;const g=get(parse(r),1,parseInt(p.id.slice(2),16));if(g){v=p.f(...g.d);if(p.x)V.cmd=p.x(...g.d)}}
+  catch(e){if(!on)return;if(++fails>=4){drop();return}}
+  if(v!=null&&(typeof v=="string"||!isNaN(v))){p.miss=0;push(p.id,v);setv(p,v)}
+  else if(++p.miss>=3){p.mt=Date.now();const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}}
+/* ligne CSV : dernière valeur connue de chaque mesure cochée (vide si trop ancienne) */
+function csvRow(){
+  const n=Date.now(),cols=PIDS.filter(p=>S.on.includes(p.id));
+  if(!cols.length)return null;
+  return [new Date(n).toISOString(),...cols.map(p=>{const v=V[p.id],t=VT[p.id];
+    if(v==null||!t||n-t>(isCrit(p)?stale()*2:120000))return "";
+    return typeof v=="string"?v:isNaN(v)?"":v.toFixed(2)})]}
 async function loop(){
   if(busy)return;busy=1;fails=0;
   try{
     if(!demo&&(!SUP||SUP.has("0133"))){try{const g=get(parse(await send("01331",2500)),1,0x33);if(g)BARO=g.d[0]}catch(e){}}
     while(on){
-      const row=[new Date().toISOString()];
-      for(const p of PIDS.filter(want)){
-        if(!on)break;
-        const keep=S.on.includes(p.id);
-        /* mesure non supportée par la voiture : on ne l'interroge pas (colonne vide dans le CSV) */
-        if(SUP&&!SUP.has(p.id)){if(keep)row.push("");continue}
-        /* PID en échec : on le retente seulement toutes les 30 s */
-        if(p.miss>=3&&Date.now()-(p.mt||0)<30000){if(keep)row.push("");continue}
-        let v=null;
-        try{const r=await send(p.id+"1",2500);fails=0;const g=get(parse(r),1,parseInt(p.id.slice(2),16));if(g){v=p.f(...g.d);if(p.x)V.cmd=p.x(...g.d)}}
-        catch(e){if(!on)break;if(++fails>=4){drop();break}}
-        if(v!=null&&(typeof v=="string"||!isNaN(v))){p.miss=0;push(p.id,v);setv(p,v)}
-        else if(++p.miss>=3){p.mt=Date.now();const e=$("#t"+p.id);if(e)e.querySelector("b").textContent="n/d"}
-        if(keep)row.push(v==null?"":typeof v=="string"?v:isNaN(v)?"":v.toFixed(2))}
+      const t1=Date.now(),all=PIDS.filter(want).filter(usable),rest=all.filter(p=>!isCrit(p));
+      let lot=rest;
+      if(rest.length>BATCH){const s=rr%rest.length;lot=[];for(let i=0;i<BATCH;i++)lot.push(rest[(s+i)%rest.length]);rr=(s+BATCH)%rest.length}
+      for(const p of [...all.filter(isCrit),...lot]){if(!on)break;await readPid(p)}
       if(!on)break;
-      evalAl();
-      if(rec&&row.length>1)recd.push(row);
-      await sleep(30)}}
+      const d=Date.now()-t1;cyc=cyc*.7+d*.3;
+      evalAl();bgUpdate();
+      if(rec){const r=csvRow();if(r)recd.push(r)}
+      /* tick() plutôt que sleep() : une minuterie serait ralentie en arrière-plan ; pause de 60 ms si le tour était vide */
+      await(d<60?sleep(60):tick())}}
   finally{busy=0}}
 function beep(){try{ac=ac||new AudioContext();ac.resume();[0,.3].forEach(d=>{const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=880;g.gain.value=.15;o.connect(g);g.connect(ac.destination);o.start(ac.currentTime+d);o.stop(ac.currentTime+d+.2)})}catch(e){}}
 function showAl(){const k=Object.values(AL).sort((a,b)=>(b.sev=="crit")-(a.sev=="crit"));
   $("#al").hidden=!k.length;$("#ai").innerHTML=k.map(a=>`<div class="${a.sev}">${a.t}</div>`).join("");$("#mu").hidden=!k.some(a=>a.sev=="crit")}
-/* valeur d'un capteur seulement si elle date de moins de 6 s */
-const fr=(id,n)=>VT[id]&&n-VT[id]<=6000?V[id]:null;
+/* valeur d'un capteur seulement si elle n'est pas périmée (voir stale) */
+const fr=(id,n)=>VT[id]&&n-VT[id]<=stale()?V[id]:null;
 function evalAl(){
   const n=Date.now(),A={},add=(k,s,t)=>A[k]={sev:s,t},c=fr("0105",n),o=fr("015C",n),r=fr("010C",n),ld=fr("0104",n),mp=fr("010B",n),ra=fr("0170",n),run=r>400;
   const dg=v=>S.imp?(v*1.8+32).toFixed(0)+" °F":v.toFixed(0)+" °C",dr=x=>(S.imp?x*1.8:x).toFixed(0)+(S.imp?" °F/min":" °C/min");
   /* capteur qui répondait puis ne répond plus */
   for(const [id,nom] of [["0105","du liquide de refroidissement"],["015C","de l’huile moteur"]])
-    if(VT[id]&&n-VT[id]>6000)add("l"+id,"crit","Mesure "+nom+" perdue : le capteur ne répond plus. Surveillez la température autrement.");
+    if(VT[id]&&n-VT[id]>stale())add("l"+id,"crit","Mesure "+nom+" perdue : le capteur ne répond plus. Surveillez la température autrement.");
   const tmp=(k,v,lim,wm,nom,fault)=>{if(v==null)return;
     if(v<=-30||v>=fault){add(k+"s","crit","Sonde "+nom+" : valeur aberrante ("+dg(v)+"). Capteur ou câblage défaillant : cette mesure n’est plus fiable.");return}
     if(v>=lim)add(k,"crit","Surchauffe "+nom+" : "+dg(v)+". Arrêtez-vous dès que possible.");
@@ -353,7 +412,10 @@ function evalAl(){
   for(const k in A){if(!AL[k]&&A[k].sev=="crit")lastBeep=0;AL[k]={...A[k],ts:n}}
   for(const k in AL)if(n-AL[k].ts>15000)delete AL[k];
   showAl();
-  if(Object.values(AL).some(a=>a.sev=="crit")&&S.snd&&n>mute&&n-lastBeep>4000){lastBeep=n;beep();try{navigator.vibrate&&navigator.vibrate([250,120,250])}catch(e){}}}
+  const crit=Object.entries(AL).filter(([k,a])=>a.sev=="crit");
+  if(crit.length&&S.snd&&n>mute&&n-lastBeep>4000){lastBeep=n;beep();try{navigator.vibrate&&navigator.vibrate([250,120,250])}catch(e){}}
+  /* appli en arrière-plan : le bip ne suffit pas, on envoie une notification */
+  if(document.hidden&&S.snd&&n>mute)for(const [k,a] of crit)notifyAlert(k,a.t)}
 
 /* --- défauts --- */
 const need=()=>on||(msg("Connectez l’adaptateur ou lancez la démo d’abord."),0);
@@ -408,6 +470,7 @@ $("#un").onchange=e=>{S.imp=+e.target.value;save();tiles()};
 setn("#tm","tmax",60,150);setn("#om","omax",60,200);setn("#ri","rise",1,30);setn("#dr","drop",1,40);setn("#rm","rmax",1000,9000);
 $("#tu").onchange=e=>{S.turbo=+e.target.checked;save()};
 $("#sn").onchange=e=>{S.snd=+e.target.checked;save();if(e.target.checked)beep()};
+$("#bg").onchange=e=>{S.bg=+e.target.checked;save();if(on&&!demo){if(S.bg)bgStart();else bgStop()}};
 $("#sc").onchange=e=>{scn=+e.target.value;t0=Date.now()};
 $("#mu").onclick=()=>{mute=Date.now()+60000};
 $("#ts").onclick=async()=>{const i=$("#ti"),c=i.value.trim().toUpperCase();if(!c)return;if(!need())return;i.value="";try{await send(c,8000)}catch(e){log(e.message,"!")}};
@@ -451,4 +514,4 @@ function sim(c){c=c.replace(/\s/g,"").toUpperCase().slice(0,4);const t=Date.now(
     default:return "NO DATA"}}
 
 /* --- démarrage --- */
-$("#un").value=S.imp;$("#tm").value=S.tmax;$("#rm").value=S.rmax;$("#om").value=S.omax;$("#ri").value=S.rise;$("#dr").value=S.drop;$("#tu").checked=!!S.turbo;$("#sn").checked=!!S.snd;pl();tiles();
+$("#un").value=S.imp;$("#tm").value=S.tmax;$("#rm").value=S.rmax;$("#om").value=S.omax;$("#ri").value=S.rise;$("#dr").value=S.drop;$("#tu").checked=!!S.turbo;$("#sn").checked=!!S.snd;$("#bg").checked=!!S.bg;pl();tiles();
