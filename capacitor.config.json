@@ -1,5 +1,11 @@
 {
   "appId": "fr.tableauobd.app",
   "appName": "Tableau OBD",
-  "webDir": "www"
+  "webDir": "www",
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_obd",
+      "iconColor": "#0B7A75"
+    }
+  }
 }
