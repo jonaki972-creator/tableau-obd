@@ -93,6 +93,8 @@ nav button.a{color:var(--acc);box-shadow:inset 0 3px 0 var(--acc)}
     <label>Alerte régime <input id="rm" type="number" min="1000" max="9000" step="100"> tr/min</label>
     <label><input id="tu" type="checkbox"> Moteur turbo : surveiller la pression</label>
     <label><input id="sn" type="checkbox"> Son et vibration en cas d’alerte</label>
+    <label><input id="bg" type="checkbox"> Surveillance en arrière-plan (écran éteint ou autre appli)</label>
+    <p>En arrière-plan, Android affiche une notification permanente et envoie une notification en cas d’alerte. Pour qu’il ne coupe pas la surveillance : Réglages → Applis → Tableau OBD → Batterie → Sans restriction.</p>
     <label>Scénario de démo <select id="sc" style="width:auto"><option value="0">Tout va bien</option><option value="1">Surchauffe progressive</option><option value="2">Chute rapide (fuite)</option><option value="3">Turbo faible</option></select></label>
     <p>La pression d’huile n’existe pas en OBD standard : elle ne peut pas être surveillée sans une mesure propre à votre marque.</p>
     <p>Mesures affichées en direct :</p><div id="pl"></div>
